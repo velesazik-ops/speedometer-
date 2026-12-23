@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS speedometer and trip recorder</title>
+<style>
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:#0b3b2e;color:#fff;font:17px/1.4 system-ui,Roboto,sans-serif;display:flex;flex-direction:column;padding:16px;gap:14px}
+body.over{background:#b3141c}
+#status{margin:0;min-height:48px}
+main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center}
+#speed{font-size:min(46vw,48vh);font-weight:800;line-height:.95;font-variant-numeric:tabular-nums}
+#unit{font-size:28px}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;text-align:center}
+.row b{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+.limit{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#limit{width:76px;height:76px;border-radius:50%;border:8px solid #d5202a;background:#fff;color:#111;font-size:25px;font-weight:800;display:grid;place-items:center}
+button{font:inherit;font-weight:700;min-height:56px;min-width:76px;padding:0 18px;border:0;border-radius:12px;background:#ffffff2e;color:#fff}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#go{background:#fff;color:#0b3b2e;font-size:20px}
+.acts{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
+dialog{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;padding:16px;background:#fff;color:#12241d}
+dialog button{background:#0b3b2e;min-height:48px}
+.top{display:flex;justify-content:space-between;align-items:center}h2{margin:0;font-size:26px}
+.trip{border-top:1px solid #b9c9c1;padding:16px 0;margin-top:14px}.trip p{margin:4px 0 10px}
+.trip svg{display:block;width:100%;height:170px;background:#e4efe9;margin-bottom:10px}
+.trip div{display:flex;flex-wrap:wrap;gap:8px}.trip a{display:inline-block;padding:10px 0;color:#0b5a43}
+</style>
+</head>
+<body>
+<p id="status" role="status">Tap Start and allow location. Set this up before you drive.</p>
+<main><div id="speed">--</div><div id="unit">km/h</div></main>
+<div class="row">
+<div><b id="max">0</b>Top km/h</div><div><b id="avg">0</b>Average km/h</div><div><b id="dist">0.0</b>Trip km</div>
+</div>
+<div class="limit"><button id="down" aria-label="Lower alert speed">−10</button><div id="limit" aria-label="Alert speed">60</div><button id="up" aria-label="Raise alert speed">+10</button></div>
+<div class="acts"><button id="go">Start</button><button id="sound">Beep on</button><button id="trips">Trips</button></div>
+<dialog id="log"><div class="top"><h2>Saved trips</h2><button id="close">Close</button></div>
+<p>Trips are stored only in this phone's browser. Export the ones you want to keep, because clearing browser data deletes them.</p><div id="list"></div></dialog>
+<script>
+{
+const $=i=>document.getElementById(i);
+let limit=60,beep=true,watch=null,last=null,lastFix=0,max=0,dist=0,secs=0,audio=null,lock=null,lastBeep=0,trip=null,unsaved=0;
+try{limit=+localStorage.limit||60;beep=localStorage.beep!=='0'}catch{}
+const save=()=>{try{localStorage.limit=limit;localStorage.beep=beep?'1':'0'}catch{}};
+const metres=(a,b)=>{const r=Math.PI/180,h=Math.sin((b.lat-a.lat)*r/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin((b.lon-a.lon)*r/2)**2;return 12742000*Math.asin(Math.sqrt(h))};
+const stats=()=>{$('max').textContent=Math.round(max);$('avg').textContent=secs?Math.round(dist/secs*3.6):0;$('dist').textContent=(dist/1000).toFixed(1);$('limit').textContent=limit;$('sound').textContent=beep?'Beep on':'Beep off'};
+const store=()=>{
+  if(!trip||!trip.pts.length)return true;
+  Object.assign(trip,{max,dist,secs});
+  try{localStorage['trip:'+trip.id]=JSON.stringify(trip);unsaved=0;return true}
+  catch{$('status').textContent='Phone storage is full, so this trip is not being saved. Export and delete old trips.';return false}
+};
+// Every 3 seconds while moving, every 30 seconds while standing still.
+function record(c,t,v){
+  const p=trip.pts.at(-1);
+  if(p&&t-p[0]<(v>0||p[3]>0?3000:30000))return;
+  trip.pts.push([t,+c.latitude.toFixed(6),+c.longitude.toFixed(6),+(v*3.6).toFixed(1),Math.round(c.accuracy)]);
+  if(++unsaved>=5||trip.pts.length===1)store();
+}
+const blank=()=>{$('speed').textContent='--';document.body.classList.remove('over')};
+async function awake(){try{if(watch!==null&&!document.hidden)lock=await navigator.wakeLock.request('screen')}catch{}}
+function tone(){
+  if(!beep||!audio||Date.now()-lastBeep<4000)return;
+  lastBeep=Date.now();const o=audio.createOscillator(),g=audio.createGain();
+  o.frequency.value=880;g.gain.value=.3;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+.25);
+}
+function fix(p){
+  const c=p.coords,now={lat:c.latitude,lon:c.longitude,t:p.timestamp};
+  if(c.accuracy>50){$('status').textContent=`Weak GPS signal (within ${Math.round(c.accuracy)} m). Waiting for a better fix.`;return}
+  const dt=last?(now.t-last.t)/1000:0,d=last?metres(last,now):0;
+  let v=c.speed;
+  if(v===null||Number.isNaN(v)){if(dt<=0||dt>10){last=now;return}v=d/dt}
+  if(v<.8)v=0;
+  // Trip totals count only moving time, and skip long signal gaps.
+  if(dt>0&&dt<=10&&v>0){dist+=v*dt;secs+=dt}
+  last=now;lastFix=Date.now();
+  const k=v*3.6;max=Math.max(max,k);
+  $('speed').textContent=Math.round(k);
+  $('status').textContent=`Recording trip. Position within ${Math.round(c.accuracy)} m.`;
+  record(c,p.timestamp,v);
+  const over=k>limit;document.body.classList.toggle('over',over);if(over)tone();
+  stats();
+}
+function fail(e){
+  if(e.code===1){stop();$('status').textContent='Location is blocked. Allow it for this page in your browser settings, then tap Start.'}
+  else $('status').textContent='No GPS signal yet. Keep the phone near the windscreen.';
+}
+function stop(){if(watch!==null)navigator.geolocation.clearWatch(watch);watch=null;last=null;const ok=store();lock?.release?.().catch(()=>{});lock=null;blank();$('go').textContent='Start';if(ok)$('status').textContent=trip?.pts.length?'Stopped. Trip saved under Trips.':'Stopped.';trip=null}
+$('go').onclick=()=>{
+  if(watch!==null)return stop();
+  if(!window.isSecureContext||!navigator.geolocation){$('status').textContent='The browser only gives GPS to pages on an https web address. Host this file online and open it from there.';return}
+  try{audio??=new AudioContext();audio.resume()}catch{}
+  max=dist=secs=unsaved=0;trip={id:Date.now(),pts:[]};stats();$('status').textContent='Finding GPS signal...';$('go').textContent='Stop';lastFix=Date.now();
+  watch=navigator.geolocation.watchPosition(fix,fail,{enableHighAccuracy:true,maximumAge:0,timeout:15000});awake();
+};
+$('down').onclick=()=>{limit=Math.max(10,limit-10);save();stats()};
+$('up').onclick=()=>{limit=Math.min(200,limit+10);save();stats()};
+$('sound').onclick=()=>{beep=!beep;save();stats()};
+const stamp=t=>new Date(t).toLocaleString('sv-SE');
+const load=()=>{const a=[];try{for(const k of Object.keys(localStorage))if(k.startsWith('trip:'))a.push(JSON.parse(localStorage[k]))}catch{}return a.sort((x,y)=>y.id-x.id)};
+// Break the line where recording paused for over a minute.
+const parts=p=>p.reduce((o,q,i)=>{i&&q[0]-p[i-1][0]<=60000?o.at(-1).push(q):o.push([q]);return o},[]);
+const csv=t=>'time_local,latitude,longitude,speed_kmh,accuracy_m\r\n'+t.pts.map(q=>[stamp(q[0]),...q.slice(1)].join()).join('\r\n');
+const kml=t=>`<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Trip ${stamp(t.id)}</name><Placemark><name>Route</name><Style><LineStyle><color>ff1c14b3</color><width>4</width></LineStyle></Style><MultiGeometry>${parts(t.pts).filter(a=>a.length>1).map(a=>`<LineString><tessellate>1</tessellate><coordinates>${a.map(q=>q[2]+','+q[1]).join(' ')}</coordinates></LineString>`).join('')}</MultiGeometry></Placemark></Document></kml>`;
+function download(t,ext,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download='trip-'+stamp(t.id).replace(/[: ]/g,'-')+'.'+ext;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}
+function route(p){
+  const f=Math.cos(p[0][1]*Math.PI/180),X=p.map(q=>q[2]*f),Y=p.map(q=>-q[1]),lo=a=>a.reduce((m,n)=>Math.min(m,n)),hi=a=>a.reduce((m,n)=>Math.max(m,n));
+  const x=lo(X),y=lo(Y),w=hi(X)-x,h=hi(Y)-y,k=Math.min(300/(w||1e-9),140/(h||1e-9),1e6),ox=(330-w*k)/2,oy=(170-h*k)/2;
+  const at=q=>[(ox+(q[2]*f-x)*k).toFixed(1),(oy+(-q[1]-y)*k).toFixed(1)];
+  const dot=(q,c)=>{const[a,b]=at(q);return`<circle cx="${a}" cy="${b}" r="6" fill="${c}"/>`};
+  return`<svg viewBox="0 0 330 170" role="img" aria-label="Route shape, green start and red end">${parts(p).map(a=>`<polyline fill="none" stroke="#0b3b2e" stroke-width="3" points="${a.map(q=>at(q).join()).join(' ')}"/>`).join('')}${dot(p[0],'#159a52')}${dot(p.at(-1),'#b3141c')}</svg>`;
+}
+function show(){
+  store();const all=load();$('list').innerHTML=all.length?'':'<p>No trips yet. Tap Start to record one.</p>';
+  for(const t of all){
+    const e=t.pts.at(-1),el=document.createElement('div');el.className='trip';
+    const live=trip?.id===t.id;
+    el.innerHTML=`<b>${stamp(t.id).slice(0,16)}${live?' (recording)':''}</b><p>${(t.dist/1000).toFixed(1)} km, ${Math.round((e[0]-t.pts[0][0])/60000)} min, top ${Math.round(t.max)} km/h, ${t.pts.length} points</p>${route(t.pts)}<div><button>CSV</button><button>KML</button>${live?'':'<button>Delete</button>'}</div><a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${e[1]},${e[2]}">Open last position in Google Maps</a>`;
+    const[c,k,d]=el.querySelectorAll('button');
+    c.onclick=()=>download(t,'csv',csv(t),'text/csv');k.onclick=()=>download(t,'kml',kml(t),'application/vnd.google-earth.kml+xml');
+    if(d)d.onclick=()=>{if(d.textContent==='Delete'){d.textContent='Tap again to delete';return}localStorage.removeItem('trip:'+t.id);show()};
+    $('list').append(el);
+  }
+}
+$('trips').onclick=()=>{show();$('log').showModal()};
+$('close').onclick=()=>$('log').close();
+addEventListener('pagehide',store);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)store();awake()});
+setInterval(()=>{if(watch!==null&&Date.now()-lastFix>6000&&$('speed').textContent!=='--'){blank();$('status').textContent='GPS signal lost. Waiting...'}},1000);
+stats();
+}
+</script>
+</body>
+</html>
